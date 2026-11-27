@@ -19,6 +19,7 @@ const cases = [
     ['connect EHOSTUNREACH 1.2.3.4:443', STATUS.NETWORK_ERROR],
     ['write EPIPE', STATUS.NETWORK_ERROR],
     ['Client network socket disconnected before secure TLS connection was established', STATUS.NETWORK_ERROR],
+    ['ECONNRESET: Failed to perform, curl: (35) BoringSSL SSL_connect: Connection closed abruptly', STATUS.NETWORK_ERROR],
 ]
 
 for (const [msg, expected] of cases) {

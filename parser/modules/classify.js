@@ -139,6 +139,7 @@ const PLAYWRIGHT_CRASH_PATTERN = /Target.*closed|browser.*closed|has been closed
 export function classifyException(message) {
     const msg = String(message || '')
     if (PROXY_ERROR_PATTERN.test(msg)) return STATUS.PROXY_ERROR
+    if (/\b(ECONNRESET|BoringSSL)\b|curl:\s*\(\d+\)/i.test(msg)) return STATUS.NETWORK_ERROR
     if (PLAYWRIGHT_CRASH_PATTERN.test(msg)) return STATUS.PLAYWRIGHT_ERROR
     if (TIMEOUT_PATTERN.test(msg)) return STATUS.TIMEOUT
     if (NETWORK_ERROR_PATTERN.test(msg)) return STATUS.NETWORK_ERROR

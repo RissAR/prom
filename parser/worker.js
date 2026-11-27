@@ -32,6 +32,8 @@ const HEARTBEAT_EVERY_MS = 30000
 const API_RETRY_SLEEP_MS = 30000
 const PARK_AFTER = 5
 const MAX_CONCURRENCY = positiveInteger(process.env.PARSER_WORKER_MAX_CONCURRENCY, 10)
+const maxRedirectsSetting = Number(process.env.PARSER_WORKER_MAX_REDIRECTS ?? 2)
+const MAX_REDIRECTS = Number.isSafeInteger(maxRedirectsSetting) && maxRedirectsSetting >= 0 ? maxRedirectsSetting : 2
 const batchPauseSetting = Number(process.env.PARSER_WORKER_BATCH_PAUSE_MS ?? 1400)
 const BATCH_PAUSE_MS = Number.isSafeInteger(batchPauseSetting) && batchPauseSetting >= 0 ? batchPauseSetting : 1400
 const COOLDOWN_MS = positiveInteger(process.env.PARSER_WORKER_COOLDOWN_MS, 300000)
@@ -161,7 +163,7 @@ async function readBatch(leaseToken, links, concurrency) {
             lightMode: true,
             concurrency,
             retry: PROXY_ROTATING,
-            maxRedirects: 0,
+            maxRedirects: MAX_REDIRECTS,
             headers: CARD_HEADERS,
             deferBlocking: true,
             rotating: PROXY_ROTATING,
