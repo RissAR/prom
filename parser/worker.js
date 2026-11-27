@@ -37,6 +37,7 @@ const MAX_REDIRECTS = Number.isSafeInteger(maxRedirectsSetting) && maxRedirectsS
 const batchPauseSetting = Number(process.env.PARSER_WORKER_BATCH_PAUSE_MS ?? 1400)
 const BATCH_PAUSE_MS = Number.isSafeInteger(batchPauseSetting) && batchPauseSetting >= 0 ? batchPauseSetting : 1400
 const COOLDOWN_MS = positiveInteger(process.env.PARSER_WORKER_COOLDOWN_MS, 300000)
+const ROTATING_429_THRESHOLD = positiveInteger(process.env.PARSER_ROTATING_429_THRESHOLD, 5)
 const STATE_DIR = process.env.PARSER_WORKER_STATE_DIR
     || path.resolve(path.dirname(ENV_FILE), '.worker-state', `worker-${encodeURIComponent(NAME)}`)
 const CARD_HEADERS = {
@@ -133,15 +134,17 @@ async function drainResults() {
     return true
 }
 
-function getPause(result, sliceLength) {
+function getPause(result, sliceLength, isRotating = false) {
     const counts = result.statusCounts
     if (counts[STATUS.CAPTCHA] || counts[STATUS.HTTP_403]) {
         return { reason: counts[STATUS.CAPTCHA] ? 'CAPTCHA' : 'HTTP 403', resumeAt: null }
     }
 
+    const count429 = counts[STATUS.HTTP_429] || 0
+    const tooMany429 = isRotating ? count429 >= ROTATING_429_THRESHOLD : count429 > 0
     const networkFailures = (counts[STATUS.TIMEOUT] || 0) + (counts[STATUS.NETWORK_ERROR] || 0)
-    if (counts[STATUS.HTTP_429] || result.retryAfterMs > 0 || result.storms || networkFailures === sliceLength) {
-        const reason = counts[STATUS.HTTP_429] ? 'HTTP 429'
+    if (tooMany429 || result.retryAfterMs > 0 || result.storms || networkFailures === sliceLength) {
+        const reason = tooMany429 ? 'HTTP 429'
             : result.retryAfterMs > 0 ? 'HTTP 503 Retry-After' : 'мережеві відмови'
         const resumeAt = Math.min(8640000000000000, Date.now() + Math.max(COOLDOWN_MS, result.retryAfterMs))
         return { reason, resumeAt }
@@ -180,6 +183,8 @@ async function readBatch(leaseToken, links, concurrency) {
             slidingWindow: true,
             flushSize: Math.min(50, concurrency),
             retry: true,
+            retryOn429: true,
+            rotating429Threshold: ROTATING_429_THRESHOLD,
             maxRedirects: MAX_REDIRECTS,
             headers: CARD_HEADERS,
             deferBlocking: true,
@@ -191,7 +196,7 @@ async function readBatch(leaseToken, links, concurrency) {
             counts[status] = (counts[status] || 0) + count
         }
 
-        const pause = getPause(result, links.length)
+        const pause = getPause(result, links.length, true)
         if (pause) {
             spool.setStop(STATE_DIR, pause.reason, pause.resumeAt)
             const when = pause.resumeAt === null ? 'до ручного відновлення' : `до ${new Date(pause.resumeAt).toISOString()}`
@@ -209,7 +214,9 @@ async function readBatch(leaseToken, links, concurrency) {
         }
 
         const remainingProcessed = Math.max(0, links.length - sentCount)
-        const captcha = (result.statusCounts[STATUS.CAPTCHA] || 0) + (result.statusCounts[STATUS.HTTP_429] || 0) + result.storms
+        const count429 = result.statusCounts[STATUS.HTTP_429] || 0
+        const reported429 = count429 >= ROTATING_429_THRESHOLD ? count429 : 0
+        const captcha = (result.statusCounts[STATUS.CAPTCHA] || 0) + reported429 + result.storms
         if (remainingProcessed > 0 || captcha > 0 || pause) {
             const hbPaused = await heartbeat({
                 processed: remainingProcessed,

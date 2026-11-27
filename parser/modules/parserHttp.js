@@ -346,7 +346,8 @@ export async function parserHttp(
                     return { error_type: 0, status: STATUS.CAPTCHA, status_detail: `HTTP ${res.status} challenge` }
                 }
                 const retryAfter = res.headers['retry-after']?.trim()
-                if ((res.status === 429 || res.status === 503) && retryAfter) {
+                const trackRetryAfter = res.status === 503 || (res.status === 429 && !runOptions?.retryOn429)
+                if (trackRetryAfter && retryAfter) {
                     const waitMs = /^\d+$/.test(retryAfter)
                         ? Number(retryAfter) * 1000
                         : Date.parse(retryAfter) - Date.now()
@@ -388,7 +389,7 @@ export async function parserHttp(
     }
 
     const shouldRetry = (pd) =>
-        pd?.status !== STATUS.HTTP_429 && (
+        (pd?.status !== STATUS.HTTP_429 || Boolean(runOptions?.retryOn429)) && (
             !pd ||
             pd.error_type === 0 ||
             pd.error_type === 2 ||
@@ -447,6 +448,8 @@ export async function parserHttp(
             let nextIdx = 0
             let stopDispatch = false
             let badTotal = 0
+            let count429 = 0
+            const max429 = Math.max(1, parseInt(runOptions?.rotating429Threshold, 10) || 5)
             const flushThreshold = Math.max(10, parseInt(runOptions?.flushSize, 10) || Math.min(BATCH_SIZE, concurrency))
             let flushPromise = Promise.resolve()
 
@@ -468,8 +471,13 @@ export async function parserHttp(
 
                     const st = productData?.status
                     if (st && BLOCK_LIKE.includes(st)) badTotal++
-                    if (runOptions?.deferBlocking && (st === STATUS.CAPTCHA || st === STATUS.HTTP_403 || st === STATUS.HTTP_429)) {
-                        stopDispatch = true
+                    if (st === STATUS.HTTP_429) count429++
+                    if (runOptions?.deferBlocking) {
+                        if (st === STATUS.CAPTCHA || st === STATUS.HTTP_403) {
+                            stopDispatch = true
+                        } else if (st === STATUS.HTTP_429 && (!runOptions?.retryOn429 || count429 >= max429)) {
+                            stopDispatch = true
+                        }
                     }
                     if (processedCount % 50 === 0 || processedCount === data.length) {
                         console.log(`📌 Прогрес: ${processedCount}/${data.length}`)
