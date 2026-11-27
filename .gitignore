@@ -1,0 +1,17 @@
+# Dependencies & virtualenvs
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Secrets & environment
+.env
+.env.*
+!.env.example
+
+# Runtime state & logs
+.worker-state/
+*.log
+npm-debug.log*
+.DS_Store
