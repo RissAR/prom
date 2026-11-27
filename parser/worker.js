@@ -153,6 +153,74 @@ function getPause(result, sliceLength) {
 async function readBatch(leaseToken, links, concurrency) {
     const counts = {}
     let paused = false
+
+    if (BATCH_PAUSE_MS === 0 && PROXY_ROTATING) {
+        let sentCount = 0
+        const onBatch = async (batch) => {
+            spool.save(STATE_DIR, {
+                lease_token: leaseToken,
+                marketplace_id: MARKETPLACE_ID,
+                products: batch.products,
+                errors: batch.errors,
+            })
+            await drainResults()
+            const batchSize = batch.products.length + batch.errors.length
+            sentCount += batchSize
+            const hbPaused = await heartbeat({
+                processed: batchSize,
+                captcha: 0,
+                current_item: batch.products.at(-1)?.name ?? null,
+            })
+            if (hbPaused) paused = true
+        }
+
+        const result = await parserHttp(links, MARKETPLACE_KEY, onBatch, null, null, PROXY_CONFIG, {
+            lightMode: true,
+            concurrency,
+            slidingWindow: true,
+            flushSize: Math.min(50, concurrency),
+            retry: true,
+            maxRedirects: MAX_REDIRECTS,
+            headers: CARD_HEADERS,
+            deferBlocking: true,
+            rotating: true,
+            skipIpCheck: true,
+        })
+
+        for (const [status, count] of Object.entries(result.statusCounts)) {
+            counts[status] = (counts[status] || 0) + count
+        }
+
+        const pause = getPause(result, links.length)
+        if (pause) {
+            spool.setStop(STATE_DIR, pause.reason, pause.resumeAt)
+            const when = pause.resumeAt === null ? 'до ручного відновлення' : `до ${new Date(pause.resumeAt).toISOString()}`
+            console.error(`${now()} 🛑 ${pause.reason}: читання призупинено ${when}`)
+        }
+
+        if (result.products.length > 0 || result.errors.length > 0) {
+            spool.save(STATE_DIR, {
+                lease_token: leaseToken,
+                marketplace_id: MARKETPLACE_ID,
+                products: result.products,
+                errors: result.errors,
+            })
+            await drainResults()
+        }
+
+        const remainingProcessed = Math.max(0, links.length - sentCount)
+        const captcha = (result.statusCounts[STATUS.CAPTCHA] || 0) + (result.statusCounts[STATUS.HTTP_429] || 0) + result.storms
+        if (remainingProcessed > 0 || captcha > 0 || pause) {
+            const hbPaused = await heartbeat({
+                processed: remainingProcessed,
+                captcha,
+                current_item: pause?.reason ?? links.at(-1)?.url ?? null,
+            })
+            if (hbPaused) paused = true
+        }
+        return { paused, counts }
+    }
+
     for (let i = 0; i < links.length && !stopping; i += concurrency) {
         const waitMs = nextBatchAt - Date.now()
         if (waitMs > 0) await sleep(waitMs)

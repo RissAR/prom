@@ -410,7 +410,84 @@ export async function parserHttp(
 
     if (onProgress) onProgress(0, data.length).catch(() => {})
 
+    const recordResult = (item, productData) => {
+        if (productData?.status && productData.status !== STATUS.SUCCESS) {
+            errors.push({
+                url_id: item.id,
+                error_type: productData.error_type ?? 0,
+                marketplace_id: item.marketplace_id,
+                status: productData.status,
+                status_detail: productData.status_detail || null,
+            })
+            recordStatus(productData.status)
+            recordBlockEvent(productData.status)
+        } else if (!productData?.price || String(productData.price).trim() === '') {
+            errors.push({
+                url_id: item.id,
+                error_type: 2,
+                marketplace_id: item.marketplace_id,
+                status: STATUS.NO_PRICE,
+                status_detail: 'price attribute empty',
+            })
+            recordStatus(STATUS.NO_PRICE)
+        } else {
+            productsData.push(productData)
+            recordStatus(STATUS.SUCCESS)
+        }
+
+        processedCount++
+        lastProgress = Date.now()
+        if (onProgress && (processedCount % 10 === 0 || processedCount === data.length)) {
+            onProgress(processedCount, data.length, productData?.name || null).catch(() => {})
+        }
+    }
+
     try {
+        if (runOptions?.slidingWindow) {
+            let nextIdx = 0
+            let stopDispatch = false
+            let badTotal = 0
+            const flushThreshold = Math.max(10, parseInt(runOptions?.flushSize, 10) || Math.min(BATCH_SIZE, concurrency))
+            let flushPromise = Promise.resolve()
+
+            const triggerFlush = () => {
+                if (!onBatch || productsData.length + errors.length < flushThreshold) return
+                flushPromise = flushPromise.then(() => flush()).catch(() => {})
+            }
+
+            const workerLoop = async () => {
+                while (!stopDispatch) {
+                    const idx = nextIdx++
+                    if (idx >= data.length) break
+                    const item = data[idx]
+                    let productData = await attempt(item)
+                    if (runOptions?.retry !== false && shouldRetry(productData)) {
+                        productData = await attempt(item)
+                    }
+                    recordResult(item, productData)
+
+                    const st = productData?.status
+                    if (st && BLOCK_LIKE.includes(st)) badTotal++
+                    if (runOptions?.deferBlocking && (st === STATUS.CAPTCHA || st === STATUS.HTTP_403 || st === STATUS.HTTP_429)) {
+                        stopDispatch = true
+                    }
+                    if (processedCount % 50 === 0 || processedCount === data.length) {
+                        console.log(`📌 Прогрес: ${processedCount}/${data.length}`)
+                    }
+                    triggerFlush()
+                }
+            }
+
+            const poolSize = Math.min(concurrency, data.length)
+            await Promise.all(Array.from({ length: poolSize }, () => workerLoop()))
+            await flushPromise
+            if (productsData.length + errors.length > 0 && onBatch) await flush()
+
+            if (processedCount >= STORM_MIN_CHUNK && badTotal >= Math.min(STORM_MIN_FAILS, Math.ceil(processedCount * STORM_SHARE))) {
+                recordStorm(badTotal, processedCount)
+                if (onAlert) await onAlert(`Шторм відмов: ${badTotal} з ${processedCount} запитів без відповіді — схоже на блок адреси`).catch(() => {})
+            }
+        } else {
         for (let i = 0; i < data.length; i += concurrency) {
             const slice = data.slice(i, i + concurrency)
 
@@ -423,38 +500,7 @@ export async function parserHttp(
             )
 
             for (const { item, productData } of results) {
-                // Перевірка по status, а не по правдивості error_type — error_type:0
-                // це JS-falsy, і саме на цьому раніше горів браузерний режим
-                // (детальний коментар у parser.js на тому ж місці).
-                if (productData?.status && productData.status !== STATUS.SUCCESS) {
-                    errors.push({
-                        url_id: item.id,
-                        error_type: productData.error_type ?? 0,
-                        marketplace_id: item.marketplace_id,
-                        status: productData.status,
-                        status_detail: productData.status_detail || null,
-                    })
-                    recordStatus(productData.status)
-                    recordBlockEvent(productData.status)
-                } else if (!productData?.price || String(productData.price).trim() === '') {
-                    errors.push({
-                        url_id: item.id,
-                        error_type: 2,
-                        marketplace_id: item.marketplace_id,
-                        status: STATUS.NO_PRICE,
-                        status_detail: 'price attribute empty',
-                    })
-                    recordStatus(STATUS.NO_PRICE)
-                } else {
-                    productsData.push(productData)
-                    recordStatus(STATUS.SUCCESS)
-                }
-
-                processedCount++
-                lastProgress = Date.now()
-                if (onProgress && (processedCount % 10 === 0 || processedCount === data.length)) {
-                    onProgress(processedCount, data.length, productData?.name || null).catch(() => {})
-                }
+                recordResult(item, productData)
             }
 
             console.log(`📌 Прогрес: ${processedCount}/${data.length}`)
@@ -526,6 +572,7 @@ export async function parserHttp(
                 if (onAlert) await onAlert(`Шторм відмов: ${badInChunk} з ${slice.length} запитів без відповіді — схоже на блок адреси`).catch(() => {})
             }
             if (!runOptions?.deferBlocking) await maybePauseForBlocking()
+        }
         }
     } finally {
         clearInterval(stallTimer)
