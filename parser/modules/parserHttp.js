@@ -513,7 +513,10 @@ export async function parserHttp(
             await flushPromise
             if (productsData.length + errors.length > 0 && onBatch) await flush()
 
-            if (processedCount >= STORM_MIN_CHUNK && badTotal >= Math.min(STORM_MIN_FAILS, Math.ceil(processedCount * STORM_SHARE))) {
+            const stormThreshold = runOptions?.rotating
+                ? Math.max(STORM_MIN_FAILS, Math.ceil(processedCount * STORM_SHARE))
+                : Math.min(STORM_MIN_FAILS, Math.ceil(processedCount * STORM_SHARE))
+            if (processedCount >= STORM_MIN_CHUNK && badTotal >= stormThreshold) {
                 recordStorm(badTotal, processedCount)
                 if (onAlert) await onAlert(`Шторм відмов: ${badTotal} з ${processedCount} запитів без відповіді — схоже на блок адреси`).catch(() => {})
             }

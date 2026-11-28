@@ -160,7 +160,22 @@ async function readBatch(leaseToken, links, concurrency) {
 
     if (BATCH_PAUSE_MS === 0 && PROXY_ROTATING) {
         let sentCount = 0
+        const urlById = new Map(links.map((item) => [item.id, item.url]))
+        const logFailedItems = (errors) => {
+            if (!Array.isArray(errors) || errors.length === 0) return
+            const limit = Math.min(errors.length, 25)
+            for (let i = 0; i < limit; i++) {
+                const err = errors[i]
+                const url = urlById.get(err.url_id) || `url_id=${err.url_id}`
+                const detail = err.status_detail ? ` (${err.status_detail})` : ''
+                console.log(`${now()} ⚠️ ${err.status || 'error'}: ${url}${detail}`)
+            }
+            if (errors.length > limit) {
+                console.log(`${now()} ⚠️ ... ще ${errors.length - limit} помилок у цій порції`)
+            }
+        }
         const onBatch = async (batch) => {
+            logFailedItems(batch.errors)
             spool.save(STATE_DIR, {
                 lease_token: leaseToken,
                 marketplace_id: MARKETPLACE_ID,
@@ -206,6 +221,7 @@ async function readBatch(leaseToken, links, concurrency) {
         }
 
         if (result.products.length > 0 || result.errors.length > 0) {
+            logFailedItems(result.errors)
             spool.save(STATE_DIR, {
                 lease_token: leaseToken,
                 marketplace_id: MARKETPLACE_ID,
@@ -304,14 +320,32 @@ async function main() {
         }
         lastIpCheckAt = Date.now()
     }
+    const waitForWorkerProxyIp = async () => {
+        if (!parsedProxy) return true
+        const backoffStepsMs = [15000, 30000, 60000, 120000, 300000]
+        let failCount = 0
+        while (!stopping) {
+            try {
+                await verifyWorkerProxyIp()
+                if (failCount > 0) console.log(`${now()} ✅ проксі відновився, продовжую роботу`)
+                return true
+            } catch (e) {
+                const waitMs = backoffStepsMs[Math.min(failCount, backoffStepsMs.length - 1)]
+                failCount++
+                console.error(`${now()} ⚠️ ${e?.message || e} — чекаю ${Math.round(waitMs / 1000)} с перед повторною перевіркою`)
+                await sleep(waitMs)
+            }
+        }
+        return false
+    }
     if (parsedProxy) {
-        await verifyWorkerProxyIp()
+        if (!await waitForWorkerProxyIp()) return
     }
     let idleRounds = 0
 
     while (!stopping) {
         if (parsedProxy && Date.now() - lastIpCheckAt >= IP_CHECK_INTERVAL_MS) {
-            await verifyWorkerProxyIp()
+            if (!await waitForWorkerProxyIp()) break
         }
         if (!await drainResults()) {
             await sleep(API_RETRY_SLEEP_MS)
