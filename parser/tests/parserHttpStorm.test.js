@@ -201,3 +201,86 @@ test('slidingWindow + rotating: одиничний 503 з Retry-After не ст�
         srv.close()
     }
 })
+
+test('slidingWindow + rotating: подвійний _SSR_SKIPPED=true дочитується на 3-й спробі, а CAPTCHA/403 не ретраїться', async () => {
+    process.env.PARSER_HTTP_TIMEOUT = '2000'
+    process.env.PARSER_CAPTCHA_PAUSE_STEPS_MIN = '0'
+    process.env.PARSER_STOP_ON_CAPTCHA = '0'
+    const { parserHttp } = await import('../modules/parserHttp.js')
+    const OK = '<html><body><div data-qaid="main_product_info"><div data-qaid="product_price" data-qaprice="16">16 грн</div><div data-qaid="product_presence">Готово до відправки</div></div></body></html>'
+    const SSR_SKIPPED = '<!doctype html><html><body><div id="spa-root"></div><script>window._SSR_SKIPPED=true;window.ApolloCacheState={};window.xIsBot=false;</script></body></html>'
+    const CAPTCHA_HTML = '<!doctype html><html><body><script>window.xIsBot = true</script></body></html>'
+    const seen = new Map()
+    const srv = http.createServer((req, res) => {
+        const count = (seen.get(req.url) || 0) + 1
+        seen.set(req.url, count)
+        if (req.url === '/ssr-twice.html' && count <= 2) {
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+            res.end(SSR_SKIPPED)
+            return
+        }
+        if (req.url === '/ssr-always.html') {
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+            res.end(SSR_SKIPPED)
+            return
+        }
+        if (req.url === '/captcha-once.html') {
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+            res.end(CAPTCHA_HTML)
+            return
+        }
+        if (req.url === '/forbidden-once.html') {
+            res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' }).end()
+            return
+        }
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.end(OK)
+    })
+    const port = await listen(srv)
+    try {
+        const res = await parserHttp([
+            { id: 1, url: `http://127.0.0.1:${port}/ssr-twice.html`, product_id: 1, competitor_id: 5, marketplace_id: 1 },
+            { id: 2, url: `http://127.0.0.1:${port}/ssr-always.html`, product_id: 2, competitor_id: 5, marketplace_id: 1 },
+        ], 'prom', null, null, null, null, {
+            lightMode: true,
+            concurrency: 2,
+            slidingWindow: true,
+            rotating: true,
+            retry: true,
+            deferBlocking: true,
+            ssrRetryDelayMs: 10,
+            networkRetryDelayMs: 10,
+        })
+        assert.equal(seen.get('/ssr-twice.html'), 3, '2× _SSR_SKIPPED → 3-тя спроба успішна')
+        assert.equal(seen.get('/ssr-always.html'), 4, 'максимум 1 + 3 спроби на постійний _SSR_SKIPPED')
+        assert.equal(res.statusCounts.success, 1)
+        assert.equal(res.statusCounts.selector_not_found, 1)
+        assert.equal(res.errors[0].status_detail, 'SSR skipped by Prom')
+
+        await parserHttp([
+            { id: 3, url: `http://127.0.0.1:${port}/captcha-once.html`, product_id: 3, competitor_id: 5, marketplace_id: 1 },
+        ], 'prom', null, null, null, null, {
+            lightMode: true,
+            concurrency: 1,
+            slidingWindow: true,
+            rotating: true,
+            retry: true,
+            deferBlocking: true,
+        })
+        assert.equal(seen.get('/captcha-once.html'), 1, 'CAPTCHA ніколи не ретраїться')
+
+        await parserHttp([
+            { id: 4, url: `http://127.0.0.1:${port}/forbidden-once.html`, product_id: 4, competitor_id: 5, marketplace_id: 1 },
+        ], 'prom', null, null, null, null, {
+            lightMode: true,
+            concurrency: 1,
+            slidingWindow: true,
+            rotating: true,
+            retry: true,
+            deferBlocking: true,
+        })
+        assert.equal(seen.get('/forbidden-once.html'), 1, 'HTTP 403 ніколи не ретраїться')
+    } finally {
+        srv.close()
+    }
+})

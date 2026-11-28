@@ -374,9 +374,11 @@ export async function parserHttp(
             const selectorFound = readyMarkersPresent(res.body, marketplace)
             const removedFlag = isRemoved(item.url, res.finalUrl)
             const captchaDetected = !selectorFound && !removedFlag && isCaptchaPage(res.body)
+            const ssrSkipped = !selectorFound && !removedFlag && !captchaDetected
+                && /window\._SSR_SKIPPED\s*=\s*true\b/.test(res.body)
             const parsed = !removedFlag ? parsers[marketplace](res.body, item) : null
 
-            return decideAttemptStatus({
+            const classified = decideAttemptStatus({
                 hasResponse: true,
                 httpStatus: res.status,
                 selectorFound,
@@ -385,12 +387,19 @@ export async function parserHttp(
                 captchaDetected,
                 parsed,
             })
+            if (ssrSkipped) {
+                classified._ssrSkipped = true
+                classified.status_detail = 'SSR skipped by Prom'
+            }
+            return classified
         } catch (e) {
             return { error_type: 0, status: classifyException(e?.message), status_detail: e?.message || null }
         }
     }
 
     const shouldRetry = (pd) =>
+        pd?.status !== STATUS.CAPTCHA &&
+        pd?.status !== STATUS.HTTP_403 &&
         (pd?.status !== STATUS.HTTP_429 || Boolean(runOptions?.retryOn429)) && (
             !pd ||
             pd.error_type === 0 ||
@@ -456,6 +465,10 @@ export async function parserHttp(
             const max429 = Math.max(1, parseInt(runOptions?.rotating429Threshold, 10) || 5)
             const max503 = Math.max(1, parseInt(runOptions?.rotating503Threshold, 10) || 5)
             const networkRetryDelayMs = runOptions?.networkRetryDelayMs ?? (runOptions?.rotating ? 1500 : 0)
+            const ssrRetryDelayMs = runOptions?.ssrRetryDelayMs ?? (runOptions?.rotating ? 400 : 0)
+            const maxExtraRetries = runOptions?.rotating
+                ? Math.max(1, parseInt(runOptions?.maxTransientRetries, 10) || 3)
+                : 1
             const flushThreshold = Math.max(10, parseInt(runOptions?.flushSize, 10) || Math.min(BATCH_SIZE, concurrency))
             let flushPromise = Promise.resolve()
 
@@ -470,11 +483,20 @@ export async function parserHttp(
                     if (idx >= data.length) break
                     const item = data[idx]
                     let productData = await attempt(item)
-                    if (runOptions?.retry !== false && shouldRetry(productData)) {
-                        if (networkRetryDelayMs > 0 && (productData?.status === STATUS.NETWORK_ERROR || productData?.status === STATUS.TIMEOUT)) {
-                            await new Promise((r) => setTimeout(r, networkRetryDelayMs))
+                    if (runOptions?.retry !== false) {
+                        for (let retryNo = 1; retryNo <= maxExtraRetries && shouldRetry(productData); retryNo++) {
+                            const isTransientMultiRetry = runOptions?.rotating && (
+                                productData?._ssrSkipped ||
+                                productData?.status === STATUS.NETWORK_ERROR
+                            )
+                            if (retryNo > 1 && !isTransientMultiRetry) break
+                            if (networkRetryDelayMs > 0 && (productData?.status === STATUS.NETWORK_ERROR || productData?.status === STATUS.TIMEOUT)) {
+                                await new Promise((r) => setTimeout(r, networkRetryDelayMs))
+                            } else if (ssrRetryDelayMs > 0 && productData?._ssrSkipped) {
+                                await new Promise((r) => setTimeout(r, ssrRetryDelayMs))
+                            }
+                            productData = await attempt(item)
                         }
-                        productData = await attempt(item)
                     }
                     recordResult(item, productData)
 
