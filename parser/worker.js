@@ -38,6 +38,7 @@ const batchPauseSetting = Number(process.env.PARSER_WORKER_BATCH_PAUSE_MS ?? 140
 const BATCH_PAUSE_MS = Number.isSafeInteger(batchPauseSetting) && batchPauseSetting >= 0 ? batchPauseSetting : 1400
 const COOLDOWN_MS = positiveInteger(process.env.PARSER_WORKER_COOLDOWN_MS, 300000)
 const ROTATING_429_THRESHOLD = positiveInteger(process.env.PARSER_ROTATING_429_THRESHOLD, 5)
+const ROTATING_503_THRESHOLD = positiveInteger(process.env.PARSER_ROTATING_503_THRESHOLD, 5)
 const STATE_DIR = process.env.PARSER_WORKER_STATE_DIR
     || path.resolve(path.dirname(ENV_FILE), '.worker-state', `worker-${encodeURIComponent(NAME)}`)
 const CARD_HEADERS = {
@@ -185,6 +186,7 @@ async function readBatch(leaseToken, links, concurrency) {
             retry: true,
             retryOn429: true,
             rotating429Threshold: ROTATING_429_THRESHOLD,
+            rotating503Threshold: ROTATING_503_THRESHOLD,
             maxRedirects: MAX_REDIRECTS,
             headers: CARD_HEADERS,
             deferBlocking: true,
@@ -216,7 +218,7 @@ async function readBatch(leaseToken, links, concurrency) {
         const remainingProcessed = Math.max(0, links.length - sentCount)
         const count429 = result.statusCounts[STATUS.HTTP_429] || 0
         const reported429 = count429 >= ROTATING_429_THRESHOLD ? count429 : 0
-        const captcha = (result.statusCounts[STATUS.CAPTCHA] || 0) + reported429 + result.storms
+        const captcha = (result.statusCounts[STATUS.CAPTCHA] || 0) + reported429
         if (remainingProcessed > 0 || captcha > 0 || pause) {
             const hbPaused = await heartbeat({
                 processed: remainingProcessed,

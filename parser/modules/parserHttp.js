@@ -341,24 +341,24 @@ export async function parserHttp(
             trafficBytes += res.bytes
 
             // Черговий робітник зберігає порцію і керує паузою поза орендою.
+            let itemRetryAfterMs = 0
             if (runOptions?.deferBlocking) {
                 if (res.headers['cf-mitigated'] === 'challenge') {
                     return { error_type: 0, status: STATUS.CAPTCHA, status_detail: `HTTP ${res.status} challenge` }
                 }
                 const retryAfter = res.headers['retry-after']?.trim()
-                const trackRetryAfter = res.status === 503 || (res.status === 429 && !runOptions?.retryOn429)
-                if (trackRetryAfter && retryAfter) {
+                if ((res.status === 503 || res.status === 429) && retryAfter) {
                     const waitMs = /^\d+$/.test(retryAfter)
                         ? Number(retryAfter) * 1000
                         : Date.parse(retryAfter) - Date.now()
-                    if (Number.isSafeInteger(waitMs)) retryAfterMs = Math.max(retryAfterMs, waitMs)
+                    if (Number.isSafeInteger(waitMs) && waitMs > 0) itemRetryAfterMs = waitMs
                 }
             }
 
             // Поганий HTTP-статус — виходимо одразу, не розбираючи сторінку
             // (той самий ранній вихід, що в parser.js::attempt()).
             if (classifyHttpStatus(res.status)) {
-                return decideAttemptStatus({
+                const classified = decideAttemptStatus({
                     hasResponse: true,
                     httpStatus: res.status,
                     selectorFound: false,
@@ -367,6 +367,8 @@ export async function parserHttp(
                     captchaDetected: false,
                     parsed: null,
                 })
+                if (itemRetryAfterMs > 0) classified._retryAfterMs = itemRetryAfterMs
+                return classified
             }
 
             const selectorFound = readyMarkersPresent(res.body, marketplace)
@@ -449,7 +451,11 @@ export async function parserHttp(
             let stopDispatch = false
             let badTotal = 0
             let count429 = 0
+            let count503RetryAfter = 0
+            let max503RetryAfterMs = 0
             const max429 = Math.max(1, parseInt(runOptions?.rotating429Threshold, 10) || 5)
+            const max503 = Math.max(1, parseInt(runOptions?.rotating503Threshold, 10) || 5)
+            const networkRetryDelayMs = runOptions?.networkRetryDelayMs ?? (runOptions?.rotating ? 1500 : 0)
             const flushThreshold = Math.max(10, parseInt(runOptions?.flushSize, 10) || Math.min(BATCH_SIZE, concurrency))
             let flushPromise = Promise.resolve()
 
@@ -465,6 +471,9 @@ export async function parserHttp(
                     const item = data[idx]
                     let productData = await attempt(item)
                     if (runOptions?.retry !== false && shouldRetry(productData)) {
+                        if (networkRetryDelayMs > 0 && (productData?.status === STATUS.NETWORK_ERROR || productData?.status === STATUS.TIMEOUT)) {
+                            await new Promise((r) => setTimeout(r, networkRetryDelayMs))
+                        }
                         productData = await attempt(item)
                     }
                     recordResult(item, productData)
@@ -472,6 +481,19 @@ export async function parserHttp(
                     const st = productData?.status
                     if (st && BLOCK_LIKE.includes(st)) badTotal++
                     if (st === STATUS.HTTP_429) count429++
+                    if (productData?._retryAfterMs > 0) {
+                        if (st === STATUS.HTTP_429) {
+                            if (!runOptions?.retryOn429 || count429 >= max429) {
+                                retryAfterMs = Math.max(retryAfterMs, productData._retryAfterMs)
+                            }
+                        } else if (st === STATUS.HTTP_5XX) {
+                            count503RetryAfter++
+                            max503RetryAfterMs = Math.max(max503RetryAfterMs, productData._retryAfterMs)
+                            if (!runOptions?.rotating || count503RetryAfter >= max503) {
+                                retryAfterMs = Math.max(retryAfterMs, max503RetryAfterMs)
+                            }
+                        }
+                    }
                     if (runOptions?.deferBlocking) {
                         if (st === STATUS.CAPTCHA || st === STATUS.HTTP_403) {
                             stopDispatch = true
@@ -508,6 +530,9 @@ export async function parserHttp(
             )
 
             for (const { item, productData } of results) {
+                if (productData?._retryAfterMs > 0) {
+                    retryAfterMs = Math.max(retryAfterMs, productData._retryAfterMs)
+                }
                 recordResult(item, productData)
             }
 

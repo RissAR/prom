@@ -137,3 +137,67 @@ test('slidingWindow + retryOn429: одиничний 429 ретраїться н
         srv.close()
     }
 })
+
+test('slidingWindow + rotating: одиничний 503 з Retry-After не ставить паузу, а >= порогу ставить retryAfterMs', async () => {
+    process.env.PARSER_HTTP_TIMEOUT = '2000'
+    process.env.PARSER_CAPTCHA_PAUSE_STEPS_MIN = '0'
+    process.env.PARSER_STOP_ON_CAPTCHA = '0'
+    const { parserHttp } = await import('../modules/parserHttp.js')
+    const OK = '<html><body><div data-qaid="main_product_info"><div data-qaid="product_price" data-qaprice="1999">1999 грн</div><div data-qaid="product_presence">В наявності</div></div></body></html>'
+    const seen = new Map()
+    const srv = http.createServer((req, res) => {
+        const count = (seen.get(req.url) || 0) + 1
+        seen.set(req.url, count)
+        if (req.url === '/transient-503.html' && count === 1) {
+            res.writeHead(503, { 'Retry-After': '600' }).end()
+            return
+        }
+        if (req.url.startsWith('/hard-503-')) {
+            res.writeHead(503, { 'Retry-After': '120' }).end()
+            return
+        }
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.end(OK)
+    })
+    const port = await listen(srv)
+    try {
+        const transientLinks = [
+            { id: 1, url: `http://127.0.0.1:${port}/transient-503.html`, product_id: 1, competitor_id: 5, marketplace_id: 1 },
+            { id: 2, url: `http://127.0.0.1:${port}/hard-503-1.html`, product_id: 2, competitor_id: 5, marketplace_id: 1 },
+            ...Array.from({ length: 8 }, (_, i) => ({
+                id: i + 3, url: `http://127.0.0.1:${port}/ok-${i}.html`, product_id: i + 3, competitor_id: 5, marketplace_id: 1,
+            })),
+        ]
+        const belowThreshold = await parserHttp(transientLinks, 'prom', null, null, null, null, {
+            lightMode: true,
+            concurrency: 5,
+            slidingWindow: true,
+            rotating: true,
+            retry: true,
+            rotating503Threshold: 5,
+            deferBlocking: true,
+            networkRetryDelayMs: 0,
+        })
+        assert.equal(belowThreshold.statusCounts.success, 9, 'транзієнтний 503 ретраїться в 200')
+        assert.equal(belowThreshold.statusCounts.http_5xx, 1, 'лише 1 фінальний 503')
+        assert.equal(belowThreshold.retryAfterMs, 0, 'менше 5 фінальних 503 — без 10-хв паузи')
+
+        const stormLinks = Array.from({ length: 5 }, (_, i) => ({
+            id: 100 + i, url: `http://127.0.0.1:${port}/hard-503-${i + 10}.html`, product_id: 100 + i, competitor_id: 5, marketplace_id: 1,
+        }))
+        const atThreshold = await parserHttp(stormLinks, 'prom', null, null, null, null, {
+            lightMode: true,
+            concurrency: 5,
+            slidingWindow: true,
+            rotating: true,
+            retry: true,
+            rotating503Threshold: 5,
+            deferBlocking: true,
+            networkRetryDelayMs: 0,
+        })
+        assert.equal(atThreshold.statusCounts.http_5xx, 5)
+        assert.equal(atThreshold.retryAfterMs, 120000, '5 фінальних 503 — вмикає Retry-After паузу')
+    } finally {
+        srv.close()
+    }
+})
